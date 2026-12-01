@@ -117,7 +117,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -168,14 +168,27 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
     return text, resp["usage"]["inputTokens"], resp["usage"]["outputTokens"]
 
 
+def _reasoning_effort(model: str) -> str:
+    """OPENAI_REASONING_EFFORT for reasoning models (gpt-5*, o1/o3/o4*), else ''.
+
+    At the default (medium) effort gpt-5-nano can spend the whole max_completion_tokens budget on
+    hidden reasoning and return an empty message; a lower effort keeps room for the answer and is
+    faster and cheaper. Applied to every system alike, so the benchmark stays fair."""
+    effort = os.getenv("OPENAI_REASONING_EFFORT", "").strip().lower()
+    name = model.rsplit("/", 1)[-1].lower()          # "openai/gpt-5-mini" -> "gpt-5-mini"
+    return effort if effort and name.startswith(("gpt-5", "o1", "o3", "o4")) else ""
+
+
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     from openai import OpenAI
 
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    extra = {"reasoning_effort": effort} if (effort := _reasoning_effort(model)) else {}
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        # Reasoning models (gpt-5*, o*) spend part of it on hidden reasoning, so apply the same floor.
+        model=model, max_completion_tokens=max(max_tokens, THINKING_FLOOR),
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}], **extra)
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
@@ -231,7 +244,10 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
+    tag = f"{provider}:{model}"
+    if provider == "openai" and (effort := _reasoning_effort(model)):
+        tag += f"@{effort}"                  # a different reasoning effort is a different answer
+    key = _cache_key(tag, system, prompt, max_tokens)
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
@@ -265,11 +281,15 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     u.output_tokens += tout
     u.by_tier[tier][0] += tin
     u.by_tier[tier][1] += tout
-    if provider != "stub":
+    if provider != "stub" and not text.strip():
+        # e.g. a reasoning model that spent its whole token budget thinking: do not freeze the
+        # empty reply in the cache, so the next run asks again instead of replaying the failure.
+        print(f"  [llm] empty reply from {model} ({tout} output tokens), not cached")
+    elif provider != "stub":
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 

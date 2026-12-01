@@ -44,8 +44,36 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    # 1. nhãn Symbol / Entity xuất hiện trong câu hỏi, nhãn dài xét trước
+    by_label: dict[str, list[str]] = {}
+    for n, d in g.nodes(data=True):
+        if not n.startswith(("sym:", "ent:")):
+            continue
+        label = canon(d.get("label") or n.split(":", 1)[1])
+        if not label or (" " not in label and len(label) < 4):    # nhãn một từ phải >= 4 ký tự
+            continue
+        by_label.setdefault(label, []).append(n)
+
+    text = question.lower()
+    matched: list[str] = []
+    for label in sorted(by_label, key=len, reverse=True):
+        # (?<![\w.]) / (?!\w|\.\w): không có chữ/số hay "a.b" sát hai bên, nên "chart" không khớp bên trong
+        # "chart.layout", nhưng dấu chấm cuối câu ("... chart.") vẫn được chấp nhận.
+        pattern = rf"(?<![\w.]){re.escape(label)}(?!\w|\.\w)"
+        if re.search(pattern, text):
+            matched.extend(by_label[label])
+            # che đoạn đã khớp để nhãn ngắn hơn không khớp lại ("map mode" rồi tới "mode")
+            text = re.sub(pattern, lambda m: "\x00" * len(m.group(0)), text)
+
+    # 2. trang của các chunk BM25 tốt nhất; lấy dư vì nhiều chunk đầu có thể cùng một trang
+    pages: list[str] = []
+    for hit in get_retriever().search(question, k_pages * 5):
+        node = f"page:{hit['slug']}"
+        if node in g and node not in pages:
+            pages.append(node)
+            if len(pages) >= k_pages:
+                break
+    return list(dict.fromkeys(matched + pages))
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +83,29 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    hub_degree = HUB_DEGREE          # đọc lúc chạy: graph_rag.HUB_DEGREE = 10**9 để tắt hub cut-off
+    seed_set = {s for s in start if s in g}
+    visited = set(seed_set)
+    frontier = [s for s in dict.fromkeys(start) if s in g]
+    seen_edges: set[tuple] = set()
+    edges: list[tuple] = []
+    for _ in range(hops):
+        nxt = []
+        for n in frontier:
+            if n not in seed_set and g.degree(n) > hub_degree:      # hub: tới được, không mở rộng tiếp
+                continue
+            for u, v, k, d in list(g.out_edges(n, keys=True, data=True)) + list(g.in_edges(n, keys=True, data=True)):
+                if d.get("relation") in SKIP_RELATIONS:
+                    continue
+                if (u, v, k) not in seen_edges:                    # MultiDiGraph: khoá là (u, v, key)
+                    seen_edges.add((u, v, k))
+                    edges.append((u, v, d))
+                other = v if u == n else u
+                if other not in visited:
+                    visited.add(other)
+                    nxt.append(other)
+        frontier = nxt
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +126,54 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    q_tokens = set(tokenize(question))
+    keep = [(u, v, d) for u, v, d in edges
+            if d.get("layer") == "llm" or d.get("relation") in {"RELATED", "LINKS_TO", "MENTIONS"}]
+    keep.sort(key=lambda e: -_edge_score(e[2], q_tokens, g, e[0], e[1]))      # sort ổn định
+    keep = keep[:MAX_FACTS]
+
+    lines, cited = [], {}
+    for u, v, d in keep:
+        srcs = _fact_sources(u, v, d)
+        line = f"{_label(g, u)} -[{d.get('relation')}]-> {_label(g, v)}   " + " ".join(f"[{s}]" for s in srcs)
+        if d.get("layer") == "llm" and d.get("evidence"):
+            line += f' "{d["evidence"]}"'
+        lines.append(line)
+        # trang được fact "nhắc tới" qua source hoặc qua đầu cạnh page: (LINKS_TO a->b nhắc cả b)
+        for s in set(srcs) | {n.split(":", 1)[1] for n in (u, v) if n.startswith("page:")}:
+            cited[s] = cited.get(s, 0) + 1
+
+    # Passages: mọi trang đã tới được, xếp theo số fact trích nó, hoà thì theo điểm BM25 của chunk tốt
+    # nhất thuộc chính trang đó (không dùng search(question, 6): đó là top toàn corpus).
+    retriever = get_retriever()
+    scores = retriever.bm25.scores(tokenize(question))
+    best: dict[str, int] = {}
+    for i, c in enumerate(retriever.chunks):
+        if c["slug"] not in best or scores[i] > scores[best[c["slug"]]]:
+            best[c["slug"]] = i
+    reached = [n.split(":", 1)[1] for n in nodes if n.startswith("page:")]
+    reached = [s for s in reached if s in best]
+    reached.sort(key=lambda s: (-cited.get(s, 0), -scores[best[s]], s))
+    top = reached[:MAX_PAGES]
+    passages = [f"[{s}] {retriever.chunks[best[s]]['text']}" for s in top]
+
+    parts = []
+    if lines:
+        parts.append("Facts from the knowledge graph:\n" + "\n".join(lines))
+    if passages:
+        parts.append("Passages:\n" + "\n\n".join(passages))
+    # pages = chỉ các trang có passage: page_recall (Part 7) đo trang gold có NỘI DUNG trong ngữ cảnh hay
+    # không; một trang chỉ xuất hiện làm nguồn của một dòng fact thì chưa đưa nội dung của nó vào.
+    return "\n\n".join(parts), top
+
+
+def _fact_sources(u: str, v: str, d: dict) -> list[str]:
+    """Slug(s) to cite for an edge. Derived edges (RELATED: source="derived") cite their page endpoints,
+    so the generator never sees a fake citation like [derived]."""
+    src = d.get("source")
+    if src and src not in ("derived", "similar", "api"):
+        return [src]
+    return [n.split(":", 1)[1] for n in (u, v) if n.startswith("page:")]
 
 
 # --------------------------------------------------------------------------- answer

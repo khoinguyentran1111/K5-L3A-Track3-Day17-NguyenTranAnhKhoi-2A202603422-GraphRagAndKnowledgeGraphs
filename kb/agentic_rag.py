@@ -84,11 +84,60 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    slugs = list(dict.fromkeys(item["slug"] for item in evidence.values()))
+    # lần search ban đầu luôn đứng đầu, kể cả khi history đã có bước khác
+    done = [f"- search({question}) -> initial search, already in the evidence"]
+    done += [f"- {h.get('action')}({h.get('arg', '')}) -> {len(h.get('added') or [])} new items"
+             for h in history if h.get("action") != "answer"]
+    prompt = (
+        f"QUESTION:\n{question}\n\n"
+        f"PREVIOUS ACTIONS (do NOT repeat any of them):\n" + "\n".join(done) + "\n\n"
+        f"PAGE SLUGS AVAILABLE FOR open_page / follow_links:\n" + (", ".join(slugs) or "(none)") + "\n\n"
+        f"EVIDENCE:\n{_context(evidence) or '(no evidence yet)'}\n\n"
+        "Reply with the JSON object only."
+    )
+    text = llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=300)
+    return _normalize_verdict(llm.parse_json(text, default={}))
 
 
-def answer(question: str, max_steps: int = 4) -> dict:
+# Fallback khi output của judge không dùng được (không phải JSON, action lạ):
+#   sufficient=False -> không bao giờ "giả vờ" là đủ bằng chứng; tín hiệu selective generation vẫn trung thực.
+#   action="answer"  -> dừng loop thay vì search(question): search lại đúng câu hỏi gốc sẽ trả về
+#                       đúng các chunk của lần search đầu, không thêm gì mới, loop cũng dừng vì "stuck"
+#                       nhưng tốn thêm một lượt tool. Controller đã trả rác một lần thì nhiều khả năng
+#                       trả rác tiếp, nên dừng sớm tiết kiệm lời gọi LLM hơn là thử lại.
+_FALLBACK = {"sufficient": False, "missing": "judge output could not be parsed", "action": "answer", "arg": ""}
+
+
+def _to_bool(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):                       # bool("false") == True, nên xử lý chuỗi riêng
+        return v.strip().lower() in ("true", "yes", "1")
+    if isinstance(v, (int, float)):
+        return v != 0
+    return False
+
+
+def _normalize_verdict(data) -> dict:
+    if not isinstance(data, dict) or not data:
+        return dict(_FALLBACK)
+    sufficient = _to_bool(data.get("sufficient"))
+    action = str(data.get("action") or "").strip().lower()
+    arg = data.get("arg")
+    arg = "" if arg is None else str(arg).strip()
+    missing = str(data.get("missing") or "").strip()
+    if sufficient:                               # đủ bằng chứng thì luôn trả lời, bỏ qua action khác
+        return {"sufficient": True, "missing": "", "action": "answer", "arg": ""}
+    if action != "answer" and action not in TOOLS:
+        return {**_FALLBACK, "missing": missing or _FALLBACK["missing"]}
+    return {"sufficient": False, "missing": missing, "action": action, "arg": arg}
+
+
+REFUSAL = "The documentation does not cover this."
+
+
+def answer(question: str, max_steps: int = 4, abstain: bool = False) -> dict:
     """Run the loop. Returns {answer, pages, steps, sufficient, trace, context_tokens}.
 
     1. Start with tool_search(question).
@@ -97,16 +146,62 @@ def answer(question: str, max_steps: int = 4) -> dict:
        If an action adds nothing new, stop (the agent is stuck).
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
+
+    abstain=True: khi verdict cuối chưa đủ thì trả REFUSAL thay vì gọi generator (tắt mặc định).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence: dict[str, dict] = {}
+
+    def add(items: list[dict]) -> list[str]:
+        new = []
+        for item in items:
+            if item["id"] not in evidence:          # dedupe theo id
+                evidence[item["id"]] = item
+                new.append(item["id"])
+        return new
+
+    add(tool_search(question))                      # bước 0: không tính vào steps
+    trace: list[dict] = []
+    sufficient = False
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        step = {**verdict, "added": [], "stop": ""}
+        trace.append(step)
+        sufficient = verdict["sufficient"]
+        if verdict["action"] == "answer":
+            step["stop"] = "answer"
+            break
+        if not verdict["arg"]:
+            step["stop"] = "empty arg"
+            break
+        step["added"] = add(TOOLS[verdict["action"]](verdict["arg"]))
+        if not step["added"]:
+            step["stop"] = "stuck"                  # hành động không thêm bằng chứng mới
+            break
+    else:
+        if trace:
+            trace[-1]["stop"] = "max_steps"
+
+    context = _context(evidence)
+    if abstain and not sufficient:
+        text = REFUSAL
+    else:
+        text = generate(question, context)
+    return {
+        "answer": text,
+        "pages": list(dict.fromkeys(item["slug"] for item in evidence.values())),
+        "steps": len(trace),                        # = số lời gọi judge
+        "sufficient": sufficient,
+        "trace": trace,
+        "context_tokens": llm.approx_tokens(context),
+    }
 
 
 if __name__ == "__main__":
     q = " ".join(sys.argv[1:]) or "Can I use the 3D view together with map mode?"
     out = answer(q)
     for i, t in enumerate(out["trace"], 1):
-        print(f"step {i}: sufficient={t['sufficient']} -> {t['action']}({t['arg']})  missing: {t['missing'][:80]}")
+        print(f"step {i}: sufficient={t['sufficient']} -> {t['action']}({t['arg']})  "
+              f"+{len(t['added'])} new  stop={t['stop'] or '-'}  missing: {t['missing'][:80]}")
     print("\n" + out["answer"])
     print("\npages:", ", ".join(out["pages"]))
     print(json.dumps({k: out[k] for k in ("steps", "sufficient", "context_tokens")}))

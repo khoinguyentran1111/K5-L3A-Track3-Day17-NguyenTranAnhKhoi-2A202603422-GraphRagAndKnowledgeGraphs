@@ -86,18 +86,45 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {t}: {desc}" for t, desc in TOPICS.items())
+    prompt = (f"TOPIC IDS (choose 1 to 3, use the id exactly):\n{topic_list}\n\n"
+              f"PAGE\nTitle: {page['title']}\nSlug: {page['slug']}\nSection: {page.get('section', '')}\n\n"
+              f"{page['markdown'][:6000]}")
+    text = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1500)
+    data = llm.parse_json(text, default={})
+    if not isinstance(data, dict):
+        data = {}
+
+    # topics: chỉ giữ id có trong TOPICS, bỏ trùng, tối đa 3; rỗng thì dùng mặc định theo section
+    raw = data.get("topics")
+    raw = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+    topics = [t for t in dict.fromkeys(str(x).strip().lower() for x in raw if isinstance(x, str)) if t in TOPICS][:3]
+    if not topics:
+        topics = ["examples"] if "example" in str(page.get("section", "")).lower() else ["getting-started"]
+
+    # facts: list chuỗi khác rỗng, tối đa 10 (model đôi khi trả 1 chuỗi, hoặc list object)
+    raw = data.get("facts")
+    if isinstance(raw, str):
+        raw = raw.splitlines()
+    facts = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict):
+            item = item.get("fact") or item.get("text") or next((v for v in item.values() if isinstance(v, str)), "")
+        if isinstance(item, str) and (fact := item.strip().lstrip("-* ").strip()):
+            facts.append(fact)
+    summary = data.get("summary")
+    summary = str(summary).strip() if summary else page["title"]
+    return {"summary": summary, "topics": topics, "facts": facts[:10]}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
-    cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
+    cached = json.loads(NOTES_FILE.read_text(encoding="utf-8")) if NOTES_FILE.exists() else {}
     todo = [p for p in pages if p["slug"] not in cached]
     if todo:
         print(f"  enriching {len(todo)} pages with {config.WORKERS} workers ...")
         for page, notes in zip(todo, llm.pmap(page_notes, todo)):
             cached[page["slug"]] = notes
-        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False))
+        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False), encoding="utf-8")
     return {p["slug"]: cached[p["slug"]] for p in pages}
 
 
@@ -115,8 +142,26 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    # Quy tắc chống chuỗi: duyệt các cặp (a, b) với a < b theo thứ tự slug tăng dần.
+    #   - b đã là bản sao      -> bỏ qua (đã có bản gốc đứng trước nó)
+    #   - a đã là bản sao      -> map b tới bản gốc của a (luôn trỏ tới gốc cuối của chuỗi)
+    #   - còn lại              -> b -> a
+    # Vì cặp có phần tử đầu nhỏ hơn luôn được xét trước, một trang đã làm bản gốc không bao giờ
+    # bị map đi chỗ khác sau đó, nên mọi giá trị trong kết quả đều là bản gốc (không có B->A, C->B).
+    sh = {p["slug"]: shingles(p["markdown"]) for p in pages}
+    sec = {p["slug"]: p.get("section", "") for p in pages}
+    slugs = sorted(sh)
+    dup: dict[str, str] = {}
+    for i, a in enumerate(slugs):
+        for b in slugs[i + 1:]:
+            if sec[a] == sec[b] or b in dup:
+                continue
+            union = len(sh[a] | sh[b])
+            if not union:                               # cả hai trang không có shingle nào
+                continue
+            if len(sh[a] & sh[b]) / union >= threshold:
+                dup[b] = dup.get(a, a)
+    return dup
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,8 +172,38 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    prompt = (
+        f"TOPIC: {topic} — {TOPICS.get(topic, '')}\n\n"
+        "FACTS FROM PAGES TAGGED WITH THIS TOPIC:\n"
+        f"{_facts_by_source(member_facts)}\n\n"
+        "RELATED FACTS FROM OTHER PAGES (not tagged with this topic). Use them to check the facts above for "
+        "disagreements, and include them only where relevant:\n"
+        f"{_facts_by_source(related_facts)}\n\n"
+        "NEAR-DUPLICATE PAGES (the same content written for another framework; NOT independent sources, so "
+        "do not report a CONFLICT just because API names differ between them):\n"
+        + ("\n".join(f"- [{d}] is a near-duplicate of [{c}]" for d, c in duplicates) or "(none)")
+    )
+    text = llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=3000)
+    return _strip_fence(text) or f"# {topic}\n\nNo facts compiled."
+
+
+def _facts_by_source(facts: list[tuple[str, str]]) -> str:
+    """One fact per line prefixed with [slug], grouped by source page (blank line between pages)."""
+    groups: dict[str, list[str]] = defaultdict(list)
+    for slug, fact in facts:
+        groups[slug].append(fact)
+    return "\n\n".join("\n".join(f"[{slug}] {f}" for f in fs) for slug, fs in groups.items()) or "(none)"
+
+
+def _strip_fence(text: str) -> str:
+    """Models sometimes wrap the article in ```markdown ... ```; the wiki file must be plain markdown."""
+    text = (text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
 
 
 def build(limit: int | None = None) -> dict:
@@ -186,9 +261,9 @@ def build(limit: int | None = None) -> dict:
 
 def _save_index_cost(name: str, stats: dict) -> None:
     path = config.OUT / "index_costs.json"
-    data = json.loads(path.read_text()) if path.exists() else {}
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     data[name] = stats
-    path.write_text(json.dumps(data, indent=2))
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 # --------------------------------------------------------------------- 4. ask

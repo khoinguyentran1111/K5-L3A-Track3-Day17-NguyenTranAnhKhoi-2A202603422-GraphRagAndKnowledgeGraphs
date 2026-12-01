@@ -23,6 +23,7 @@ They are free, deterministic entity mentions: Part 5 turns them into graph edges
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import time
 import urllib.request
@@ -186,7 +187,7 @@ def read_page(path) -> dict:
         meta[key.strip()] = value.strip()
     for key in ("links", "symbols"):
         meta[key] = [v for v in meta.get(key, "").split(", ") if v]
-    meta["slug"] = str(path).rsplit("/", 1)[-1][:-3]
+    meta["slug"] = os.path.splitext(os.path.basename(path))[0]  # works with / and \ paths
     meta["markdown"] = body
     return meta
 
